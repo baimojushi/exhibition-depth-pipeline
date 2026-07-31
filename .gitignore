@@ -1,0 +1,17 @@
+# 数据目录不入库（大文件/二进制/会话数据）
+incoming/
+sessions/
+workspace/
+cache/
+logs/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 系统
+.DS_Store
+*.tmp
+*.part
