@@ -76,7 +76,8 @@ Server MUST NOT acknowledge a frame until its bytes are fully written to disk.
 }
 Server writes chunk payload to .part atomically, fsyncs, renames to .bin,
 indexes it, then replies "chunk_ack":
-{ "type": "chunk_ack", "chunk_id": "...", "accepted": true }
+{ "type": "chunk_ack", "chunk_index": <uint64>, "accepted": bool,
+  "status": "ok" | "dup" | "crc_mismatch", "crc_ok": bool }
 
 ### heartbeat  (both directions, keepalive)
 { "type": "heartbeat", "seq": ... }
@@ -109,7 +110,8 @@ Transitions:
 incoming/<session_id>/chunks/chunk_<chunk_index:06d>.part   (being written)
 incoming/<session_id>/chunks/chunk_<chunk_index:06d>.bin    (committed)
 sessions/<session_id>/manifest.json                          (final, after validation)
-sessions/<session_id>/index/frames.sqlite                    (frame index)
+sessions/<session_id>/index/chunks.sqlite                    (per-chunk index: crc32c/size/frame range)
+sessions/<session_id>/derived/<session_id>.mcap              (converted bag, P1-08)
 
 ## Guarantees
 
@@ -118,3 +120,22 @@ sessions/<session_id>/index/frames.sqlite                    (frame index)
 - Out-of-order chunk delivery is accepted (re-ordered by chunk_index at validation).
 - CRC32C (Castagnoli, IEEE 0x1EDC6F41 reflected) over the raw chunk payload.
 - Heartbeat timeout (configurable, default 30s) -> session INTERRUPTED.
+
+## MCAP conversion topics (P1-08 draft, NOT frozen)
+
+Converted bags (sessions/<id>/derived/<id>.mcap, profile=ros2) use:
+
+| Topic | Type | Encoding | step |
+|---|---|---|---|
+| /hp60c/rgb/image_raw   | sensor_msgs/msg/Image | bgr8  | width*3 |
+| /hp60c/depth/image_raw | sensor_msgs/msg/Image | 16UC1 | width*2 |
+
+- Messages are ROS2 CDR (XCDR1) serialized; frame_id "hp60c_rgb"/"hp60c_depth".
+- Bag metadata records depth_projection_mode (currently "unresolved"),
+  rgb_intrinsics_draft / depth_intrinsics_draft / sdk_pointcloud_reference.
+- CameraInfo is deliberately NOT published yet: intrinsics are candidate
+  metadata only until P1-07 projection verification passes against real
+  SDK point clouds. No official point cloud topic exists either.
+- Timestamps are synthetic (i/fps, timestamp_mode=synthetic) because the
+  chunk payload carries no per-frame time; real HP60CRAW1 samples will
+  carry u64 ts_us per frame and switch this to timestamp_mode=device.
