@@ -196,3 +196,35 @@ sessions/<session_id>/
   2. run_tool 新签名 `run_tool(record, argv)`，_tool_file 必须放在 record 顶层（validate/convert/projection 一致）；cmd_replay 的缺 mcap 分支也要 finish_task+print_result+exit 三件套，避免旧 draft 的 double-append。
   3. projection-test 子 parser 原无 --synthetic 参数（synthetic 是隐式默认），显式传会 unrecognized arguments → 补 store_true 参数。
   4. replay 对短 bag（< timeout）自然播完返回 0，expected_timeout=false，两种结局都按成功处理。
+
+## 14. P1-07 真实设备定标冻结（2026-08-01）
+
+- 真实样本来自采集笔记本审计导出 `E:\BaiduSyncdisk\工作目录\audit_output.zip`（两类：`expC/` 棋盘格定标 3 轮 × 18 帧，`capture_e2e/` 测试空间 146 chunk × 6692 帧），已解压于 `samples/expC/`（npz 原始样本与 sdk_clouds 不入库，round*/ 与 sdk_clouds/ 已在 .gitignore 排除；入库的是 build 脚本 + calibration_rounds.json + report_expC.md 定标证据）。
+- 设备：HP60C，SN ASC60CF08000539，SDK v1.2.14.20240129；标定板 8×6 内角点、实测边长 24.9mm，3 轮独立标定全部 54 帧角点检测通过。
+
+### 定标结论（与笔记本 report_expC.md 一致，服务器端复现）
+
+1. **SDK 内参是忽略畸变的近似标称值**（不是已去畸变模型）：SDK fx=566.16 比实测标定均值 586.11 偏小 **3.52%**，fy 偏小 4.19%；标定恢复 k1=-0.0250±0.0041（边缘桶形畸变约 -2.5%），3 轮稳定、轮内 RMS 0.12~0.35px。
+2. **棋盘边长恢复（服务器端 54 帧复现）**：标定模型 25.16mm（**+1.05%**）vs SDK 模型 26.01mm（**+4.45%**），真值 24.9mm → 标定内参物理尺度正确，SDK 内参 X/Y 系统性偏大 ~4.5%（Z=depth 本身正确）。
+3. **冻结参数（3 轮均值）**：fx=586.1101, fy=589.1823, cx=330.8267, cy=233.5581, k1=-0.02497, k2=+0.52914, p1≈-0.00028, p2≈0.00006, k3=-1.37191（k2/k3 高阶项相互抵消，有效畸变 k1 主导；p1/p2≈0 无切向畸变）。
+
+### P1-07 真实样本验证结果（sessions/expc-real-001，18 帧）
+
+- 构建：`samples/expC/build/build_expc_session.py` 把 round1 npz 转服务器会话格式（manifest 带 calibration + incoming chunk bin），并生成 SDK 参考点云（SDK 内参反投影，stride 2、跳过 z=0、v-major/u-minor 与 point_cloud() 逐像素同序）。
+- `projection-test --session expc-real-001 --frame 0 --sdk-pointcloud samples/expC/sdk_clouds/f00.xyz`：
+  - registered（标定内参）vs SDK：**mean 27.0mm / rmse 36.3mm / max 77.6mm**
+  - naive（fx=520）vs SDK：**mean 38.2mm / rmse 42.6mm / max 118.5mm**
+  - confidence 0.9983；注册模型比 naive 更接近 SDK，两者差异本质是两套内参的尺度差（registered 物理正确、SDK 偏大 4.5%）。
+
+### depth_projection_mode 冻结
+
+- `convert_to_mcap.py`：`depth_projection_mode` 不再硬编码 unresolved —— 当 manifest 含 `sdk_pointcloud_reference=true` 且 `depth_intrinsics` 时冻结为 **`registered`**（camera_info=`calibrated:expC-3round-mean`，metadata 写入 depth_intrinsics + distortion）；模拟/未定标会话保持 **`unresolved`**（draft-not-frozen）。
+- 双向验证：expc-real-001 → registered ✓；323ff0cd（模拟）→ unresolved ✓。
+- 语义：服务器对真实设备会话生成**物理精确**点云（毫米级 X/Y，棋盘验证 +1.05%）；与 SDK 点云的 27mm 差异为两模型系统性差，不是误差。
+
+### 关键决策与坑（记录备查）
+
+1. **npz 角点处 depth 存在空洞**（54 帧中 41 帧全有效，round3/f09 达 16/48 无效）：棋盘边长统计按 6×8 网格掩码只取两端有效的邻边，避免整帧丢弃。
+2. **SDK 参考点云必须与 point_cloud() 逐像素同序**（v-major/u-minor、同 stride、跳过 z=0），否则 compare() 按索引配对全部错位。
+3. **expC 样本走服务器会话结构**（sessions/expc-real-001 + incoming/expc-real-001/chunks）即可被 P2-12 CLI 与 P1-07 工具直接消费，无需新工具；样本在 sessions/、incoming/（gitignore）不入库，构建脚本入库可复现。
+4. **capture_e2e（测试空间）是笔记本 ASCC 格式**（"ASCC" 魔数 + version1 + 帧计数 44/2s；rgb 为 JPEG85、depth 为 zstd3，但 SOI/zstd 魔数计数与帧数不匹配，需笔记本 capture 工具格式文档或导出的服务器协议格式才能解析）——列为后续端到端验证项，不影响本次定标冻结。

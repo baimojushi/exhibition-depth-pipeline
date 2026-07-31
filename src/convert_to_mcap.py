@@ -8,9 +8,10 @@ Topic draft (not frozen):
   /hp60c/depth/image_raw  sensor_msgs/msg/Image  encoding=16UC1  step=width*2
 
 CameraInfo is intentionally NOT produced: rgb_intrinsics /
-depth_intrinsics / sdk_pointcloud_reference are recorded as *draft*
-metadata candidates only, and depth_projection mode stays "unresolved"
-until P1-07 validates the projection model against real SDK point clouds.
+depth_intrinsics / distortion / sdk_pointcloud_reference are recorded as
+metadata.  depth_projection_mode is "registered" for sessions carrying a
+real-device calibration (P1-07 expC freeze) and stays "unresolved" for
+synthetic / simulator sessions.
 
 The chunk payload carries no per-frame timestamps (protocol v1), so
 timestamps are synthesized at i/fps and flagged timestamp_mode=synthetic.
@@ -156,21 +157,33 @@ def convert_session(session_id, max_frames):
     depth_step = width * 2
     rgb_len = width * height * 3
 
+    # P1-07 freeze: depth projection mode is "registered" only when the
+    # session carries a real-device calibration (expC checkerboard);
+    # synthetic / simulator sessions stay "unresolved".
+    calibrated = bool(cal.get("sdk_pointcloud_reference", False)) \
+        and bool(cal.get("depth_intrinsics"))
+    mode = "registered" if calibrated else "unresolved"
+    camera_info = "calibrated:expC-3round-mean" if calibrated \
+        else "draft-not-frozen"
+
     metadata = {
         "source_session": session_id,
         "source_state": str(manifest.get("state")),
-        "depth_projection_mode": "unresolved",
+        "depth_projection_mode": mode,
         "rgb_fmt": "bgr8",
         "depth_fmt": "16UC1",
         "fps": str(fps),
         "timestamp_mode": "synthetic",
-        "camera_info": "draft-not-frozen",
+        "camera_info": camera_info,
         "rgb_intrinsics_draft": json.dumps(cal.get("rgb_intrinsics", {}),
                                            separators=(",", ":")),
         "depth_intrinsics_draft": json.dumps(cal.get("depth_intrinsics", {}),
                                              separators=(",", ":")),
-        "sdk_pointcloud_reference": str(
-            bool(cal.get("sdk_pointcloud_reference", False))).lower(),
+        "depth_intrinsics": json.dumps(cal.get("depth_intrinsics", {}),
+                                       separators=(",", ":")),
+        "distortion": json.dumps(cal.get("distortion", {}),
+                                 separators=(",", ":")),
+        "sdk_pointcloud_reference": str(calibrated).lower(),
         "converter_version": "p1-08",
     }
 
@@ -226,8 +239,8 @@ def convert_session(session_id, max_frames):
         "frames_written": {"rgb": n_rgb, "depth": n_depth},
         "bytes": out_path.stat().st_size,
         "elapsed_s": round(time.monotonic() - t0, 3),
-        "depth_projection_mode": "unresolved",
-        "camera_info": "draft-not-frozen",
+        "depth_projection_mode": mode,
+        "camera_info": camera_info,
         "timestamp_mode": "synthetic",
     }
 
