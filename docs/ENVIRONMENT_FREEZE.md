@@ -103,6 +103,7 @@ sessions/<session_id>/
 |---|---|---|
 | websockets | 17.0.1 | 双 WebSocket 服务（serve handler 单参数 + ws.request.path 分流） |
 | google-crc32c | 1.8.0 | CRC32C 硬件加速（64MB ≈ 0.013s；纯 Python 表驱动 1MB ≈ 0.28s，已弃用） |
+| mcap | 1.4.0 | MCAP 容器写入/读取（P1-08；register_schema/register_channel/add_message API） |
 
 ### systemd 服务
 
@@ -123,3 +124,28 @@ sessions/<session_id>/
 - 索引：`sessions/<id>/index/chunks.sqlite`（列 chunk_index/chunk_id/first_frame/last_frame/frame_count/crc32c/crc_ok/size_bytes/path）
 - 数据目录验证：5×.bin 的 SQLite crc_ok 全 1；disk_status 端点返回 {total, used, free} 正常
 - 已知坑（记录备查）：websockets 17 handler 单参数签名；pkill -f 自伤用 `[i]ngest_service.py`；客户端 recv_type() 过滤心跳应答防消息错位
+
+## 9. P1-06/07/08 工具基线（2026-07-31）
+
+| 工具 | 功能 | 验证结果 |
+|---|---|---|
+| src/validate_dataset.py | 会话校验：manifest/stats/文件/CRC32C 重算/帧结构/连续性/索引一致性 → JSON {status,total_frames,crc_errors,timestamp_regressions} | 150 帧 VALID；resume VALID+stats 差异 issue；字节翻转→INVALID crc_errors=1 |
+| src/projection_verify.py | Depth 投影验证：A=SDK 参考 / B=注册模型 / C=朴素基线 三点云，逐像素对比（无 ICP） | 合成模式：registered_vs_sdk 4.9mm vs naive_vs_sdk 158mm（改善 32×）；session-frame 模式从真实 chunk 取帧 |
+| src/convert_to_mcap.py | 会话 → rosbag2 兼容 .mcap（手写 ROS2 CDR，sensor_msgs/Image） | 150 帧×2 topic 230MB，1.3s；CDR 字段回读校验通过；depth_projection_mode=unresolved，CameraInfo 不冻结 |
+
+- timestamp_regressions 当前为 0：chunk 帧格式（protocol v1）不含时间戳，真实 HP60CRAW1 样本（u64 ts_us/帧）接入后启用
+- depth_projection mode 保持 "unresolved"，直到 P1-07 用真实 SDK 点云验证通过后才冻结（见 PROTOCOL.md MCAP 章节）
+
+## 10. P1-09 ROS2 Jazzy 安装与回放 Smoke Test（2026-07-31）
+
+- 安装：`ros-jazzy-ros-base` + `ros-jazzy-rosbag2` + `ros-jazzy-rosbag2-storage-mcap`（apt，TUNA 镜像源）
+  - 源：`deb [arch=amd64] https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu noble main`
+  - **TUNA 的 ros.key 路径 404** → 改用 `apt-key adv --keyserver keyserver.ubuntu.com --recv-keys F42ED6FBAB17C654`（Open Robotics key）
+- 回放验证（全部通过）：`ros2 bag info` 正确解析手写 MCAP（300 消息、双 topic sensor_msgs/Image、时长 9.93s）；`ros2 bag play --loop` + rclpy 订阅 15s 收到 219 对消息，字段/帧率全部正确
+
+### 关键决策与坑（记录备查）
+
+1. **CDR 必须用 XCDR2 布局**（Jazzy rclpy 默认）：string 长度字段**含 null 终止符**（"bgr8"→5）；string 对象**无尾部 padding**（下一成员自行对齐，is_bigendian 紧贴 encoding 的 null）；嵌套结构体成员（std_msgs/Header）前有 4 字节 member header `00 01 00 00`。手写 XCDR1 会致 rclpy "invalid data size"。
+2. **FastDDS 在 WSL2 大消息传输失败**（614KB-921KB Image）：topic 能发现但订阅收不到（小消息正常）。解决：**运行 RMW 用 CycloneDDS**（`RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`，已装 ros-jazzy-rmw-cyclonedds-cpp）。
+3. **WSL2 DDS 发现**：默认 multicast 发现不稳定；本机回放/订阅设 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`。`ROS_LOCALHOST_ONLY` 已废弃（警告但仍 honored）。
+4. 跨 RMW 无关的验证捷径：`rclpy.serialization.deserialize_message(raw, Image())` 可直接校验 MCAP 内 CDR 字节与 ROS2 type support 的一致性（无需 init 节点）。

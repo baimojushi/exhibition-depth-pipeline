@@ -47,7 +47,15 @@ SCHEMA_NAME = "sensor_msgs/msg/Image"
 
 
 class CdrWriter:
-    """Minimal ROS2 CDR (XCDR1) serializer: members align to their size."""
+    """ROS2 CDR serializer matching rclpy's XCDR2 byte layout.
+
+    Observations from rclpy serialize_message() (Jazzy):
+      * nested struct members carry a 4-byte member header (00 01 00 00
+        for std_msgs/Header as Image member #1)
+      * string length includes the null terminator
+      * string objects are padded to a multiple of 4
+      * Time/Duration and other primitives are plain aligned fields
+    """
 
     def __init__(self):
         self.buf = bytearray()
@@ -68,12 +76,16 @@ class CdrWriter:
         self._align(4)
         self.buf += struct.pack("<i", v)
 
-    def string(self, s):
+    def xcdr_string(self, s):
+        """XCDR2 string: u32 len(including null) + bytes + null.
+
+        No trailing padding: the next member aligns itself (observed
+        rclpy places is_bigendian right after the encoding string).
+        """
         self._align(4)
-        b = s.encode("utf-8")
+        b = s.encode("utf-8") + b"\x00"
         self.buf += struct.pack("<I", len(b))
         self.buf += b
-        self.buf += b"\x00"
 
     def bytes_seq(self, b):
         self._align(4)
@@ -84,14 +96,14 @@ class CdrWriter:
 def serialize_image(sec, nanosec, frame_id, height, width,
                     encoding, step, data):
     w = CdrWriter()
-    w._align(4)
+    w.buf += b"\x00\x01\x00\x00"        # member header for std_msgs/Header
     w.i32(sec)
     w.u32(nanosec)
-    w.string(frame_id)
+    w.xcdr_string(frame_id)
     w.u32(height)
     w.u32(width)
-    w.string(encoding)
-    w.u8(0)                     # is_bigendian = false
+    w.xcdr_string(encoding)
+    w.u8(0)                             # is_bigendian = false
     w.u32(step)
     w.bytes_seq(data)
     return bytes(w.buf)
