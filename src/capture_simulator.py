@@ -6,6 +6,7 @@ bad CRC, out-of-order chunks).  Can optionally replay frames from a real
 HP60C sample file when one becomes available.
 """
 import argparse
+import array
 import asyncio
 import json
 import os
@@ -24,10 +25,13 @@ from exh_common import (  # noqa: E402
     MSG_CALIBRATION,
     MSG_CHUNK_ACK,
     MSG_CHUNK_END,
+    MSG_ERROR,
     MSG_FRAME,
     MSG_HEARTBEAT,
     MSG_HELLO,
+    MSG_HELLO_ACK,
     MSG_SESSION_START,
+    MSG_SESSION_START_ACK,
     MSG_SESSION_STOP,
     MSG_SESSION_STOP_ACK,
     crc32c,
@@ -35,19 +39,18 @@ from exh_common import (  # noqa: E402
     make_msg,
 )
 
-RANDOM = random.Random(20260731)
+_RNG = random.Random(20260731)
 
 
 def synthetic_frame(width, height, frame_index):
-    """BGR8 noise + uint16 depth (mm), deterministic per frame index."""
-    rgb = bytes(
-        RANDOM.getrandbits(8)
-        for _ in range(width * height * 3)
-    )
-    depth = struct.pack(
-        "<%dH" % (width * height),
-        *[500 + RANDOM.randrange(4500) for _ in range(width * height)],
-    )
+    """BGR8 noise + uint16 depth (mm-range), deterministic via fixed seed.
+
+    Pure stdlib: randbytes is C-fast; depth is a raw uint16 buffer
+    (0..65535, valid mm range for the HP60C).
+    """
+    n = width * height
+    rgb = _RNG.randbytes(n * 3)
+    depth = array.array("H", _RNG.randbytes(2 * n)).tobytes()
     return rgb, depth
 
 
@@ -115,24 +118,31 @@ async def run_simulator(args):
                 print("connect %s failed: %s (retry in 2s)" % (uri, exc))
                 await asyncio.sleep(2)
 
+    async def recv_type(*wanted_types):
+        """Receive control messages, ignoring unrelated ones (heartbeat etc.)."""
+        while True:
+            reply = json.loads(await ctrl.recv())
+            if reply.get("type") in wanted_types:
+                return reply
+            print("recv: ignored %s" % reply.get("type"))
+
     ctrl = await connect_with_retry(ctrl_uri)
-    data = await connect_with_retry(data_uri)
-    print("connected control+data")
+    print("connected control")
 
     # HELLO
     await ctrl.send(dump_json(make_msg(MSG_HELLO, next_seq(),
                                        device_id=args.device_id,
                                        sdk_version="simulator-0.1")))
-    reply = json.loads(await ctrl.recv())
+    reply = await recv_type(MSG_HELLO_ACK, MSG_ERROR)
     print("hello_ack:", reply)
     if reply["type"] != MSG_HELLO_ACK:
-        print("unexpected reply:", reply)
         return 1
 
     # SESSION_START
+    session_id = args.session_id or str(uuid.uuid4())
     await ctrl.send(dump_json(make_msg(MSG_SESSION_START, next_seq(),
-                                       session_id=str(uuid.uuid4()),
-                                       resume=False,
+                                       session_id=session_id,
+                                       resume=args.resume,
                                        capture_config={
                                            "width": width,
                                            "height": height,
@@ -141,18 +151,22 @@ async def run_simulator(args):
                                            "fps": fps,
                                            "depth_unit_mm": 1.0,
                                        })))
-    reply = json.loads(await ctrl.recv())
+    reply = await recv_type(MSG_SESSION_START_ACK, MSG_ERROR)
     print("session_start_ack:", reply)
     if reply["type"] != MSG_SESSION_START_ACK:
-        print("unexpected reply:", reply)
         return 1
-    session_id = reply["session_id"]
+    resume_chunks = set(reply.get("received_chunks") or [])
+
+    data_uri = "ws://%s:%d/ws/data?session_id=%s" % (args.host, args.port, session_id)
+    data = await connect_with_retry(data_uri)
+    print("connected data for session", session_id)
 
     # CALIBRATION
     calib = {
         "type": MSG_CALIBRATION,
         "protocol_version": 1,
         "seq": next_seq(),
+        "session_id": session_id,
         "rgb_intrinsics": {"fx": 386.0, "fy": 386.0, "cx": 320.0, "cy": 240.0},
         "depth_intrinsics": {"fx": 386.0, "fy": 386.0, "cx": 320.0, "cy": 240.0},
         "rgb_to_depth": {"rotation": [1, 0, 0, 0, 1, 0, 0, 0, 1],
@@ -171,36 +185,24 @@ async def run_simulator(args):
     sent_chunks = []
     last_heartbeat = time.monotonic()
     stop_reason = "normal"
+    held_chunk = None
 
-    def make_chunk(chunk_payload_bytes, first_frame, last_frame, count, crc):
-        return make_msg(
-            MSG_CHUNK_END, next_seq(),
-            chunk_index=chunk_index,
-            chunk_id=str(uuid.uuid4()),
-            first_frame=first_frame,
-            last_frame=last_frame,
-            frame_count=count,
-            crc32c="%08x" % crc,
-        )
-
-    async def send_chunk(payload_bytes, first_frame, last_frame, count,
-                         bad_crc=False, reorder_delay=0.0):
-        nonlocal chunk_index
-        if reorder_delay:
-            await asyncio.sleep(reorder_delay)
+    async def send_chunk(idx, payload_bytes, first_frame, last_frame, count,
+                         bad_crc=False):
         crc = crc32c(payload_bytes)
         if bad_crc:
             crc ^= 0xDEADBEEF
-        msg = make_chunk(payload_bytes, first_frame, last_frame, count, crc)
+        msg = make_msg(MSG_CHUNK_END, next_seq(), session_id=session_id,
+                       chunk_index=idx, chunk_id=str(uuid.uuid4()),
+                       first_frame=first_frame, last_frame=last_frame,
+                       frame_count=count, crc32c="%08x" % crc)
         await ctrl.send(dump_json(msg))
-        await data.send(payload_bytes)
-        reply = json.loads(await ctrl.recv())
+        await data.send(struct.pack("<I", idx) + payload_bytes)
+        reply = await recv_type(MSG_CHUNK_ACK, MSG_ERROR)
         print("chunk %d -> %s (crc_ok=%s)" % (
-            chunk_index, reply.get("type"),
-            reply.get("crc_ok", "?")))
+            idx, reply.get("type"), reply.get("crc_ok", "?")))
         if reply["type"] != MSG_CHUNK_ACK:
             print("chunk rejected:", reply)
-        chunk_index += 1
 
     while True:
         if args.drop_connection is not None and frame_index == args.drop_connection:
@@ -233,6 +235,7 @@ async def run_simulator(args):
 
         await ctrl.send(dump_json(make_msg(
             MSG_FRAME, next_seq(),
+            session_id=session_id,
             frame_index=idx,
             device_timestamp_us=ts_us,
             rgb_bytes=rgb_bytes,
@@ -240,13 +243,13 @@ async def run_simulator(args):
             crc32c_rgb="%08x" % crc32c(rgb),
             crc32c_depth="%08x" % crc32c(depth),
         )))
-        await data.send(bytes(payload))
         frame_index += 1
 
         # heartbeat
         now = time.monotonic()
         if now - last_heartbeat >= args.heartbeat_s:
-            await ctrl.send(dump_json(make_msg(MSG_HEARTBEAT, next_seq())))
+            await ctrl.send(dump_json(make_msg(MSG_HEARTBEAT, next_seq(),
+                                               session_id=session_id)))
             last_heartbeat = now
 
         # chunk boundary
@@ -255,39 +258,49 @@ async def run_simulator(args):
             chunk_payload.clear()
             sent_chunks.append(payload_bytes)
             last_frame = frame_index - 1
+            idx = chunk_index
 
-            if args.crc_error is not None and chunk_index == args.crc_error:
-                print("FAULT: sending chunk %d with corrupted CRC" % chunk_index)
-                await send_chunk(payload_bytes, chunk_frames_first,
+            if args.resume and idx in resume_chunks:
+                print("resume: skip chunk %d (already received)" % idx)
+                chunk_index += 1
+            elif args.crc_error is not None and idx == args.crc_error:
+                print("FAULT: chunk %d sent with corrupted CRC" % idx)
+                await send_chunk(idx, payload_bytes, chunk_frames_first,
                                  last_frame, chunk_frames, bad_crc=True)
-            elif args.duplicate_chunk is not None and chunk_index == args.duplicate_chunk:
-                print("FAULT: duplicating chunk %d" % chunk_index)
-                await send_chunk(payload_bytes, chunk_frames_first,
+                chunk_index += 1
+            elif args.duplicate_chunk is not None and idx == args.duplicate_chunk:
+                print("FAULT: duplicating chunk %d" % idx)
+                await send_chunk(idx, payload_bytes, chunk_frames_first,
                                  last_frame, chunk_frames)
-                await send_chunk(payload_bytes, chunk_frames_first,
+                await send_chunk(idx, payload_bytes, chunk_frames_first,
                                  last_frame, chunk_frames)
-            elif args.reorder and chunk_index == 0:
-                # hold this chunk, send it after the next one
-                pass
+                chunk_index += 1
+            elif args.reorder and idx == 0:
+                print("FAULT: hold chunk 0 for out-of-order delivery")
+                held_chunk = (payload_bytes, chunk_frames_first,
+                              last_frame, chunk_frames)
+                chunk_index += 1
             else:
-                await send_chunk(payload_bytes, chunk_frames_first,
+                await send_chunk(idx, payload_bytes, chunk_frames_first,
                                  last_frame, chunk_frames)
+                chunk_index += 1
 
         await asyncio.sleep(1.0 / fps)
 
-    # out-of-order flush: send held chunk 0 after chunk 1
-    if args.reorder and len(sent_chunks) >= 2:
-        held = sent_chunks[0]
-        print("FAULT: reordered chunk 0 delivered last")
-        await send_chunk(held, 0, chunk_frames - 1, chunk_frames)
+    # out-of-order flush: deliver held chunk 0 after chunk 1
+    if args.reorder and held_chunk is not None:
+        payload_bytes, first, last, count = held_chunk
+        print("FAULT: delivering held chunk 0 after chunk 1")
+        await send_chunk(0, payload_bytes, first, last, count)
 
     # SESSION_STOP
     await ctrl.send(dump_json(make_msg(
         MSG_SESSION_STOP, next_seq(),
+        session_id=session_id,
         reason=stop_reason,
         stats={"frames_sent": frame_index, "chunks_sent": len(sent_chunks)},
     )))
-    reply = json.loads(await ctrl.recv())
+    reply = await recv_type(MSG_SESSION_STOP_ACK, MSG_ERROR)
     print("session_stop_ack:", reply)
     if reply["type"] != MSG_SESSION_STOP_ACK:
         print("unexpected reply:", reply)
@@ -313,6 +326,10 @@ def main():
     ap.add_argument("--chunk-frames", type=int, default=30)
     ap.add_argument("--heartbeat-s", type=float, default=5.0)
     ap.add_argument("--device-id", default="sim-01")
+    ap.add_argument("--session-id", default=None,
+                    help="fixed session id (for resume testing)")
+    ap.add_argument("--resume", action="store_true",
+                    help="resume an interrupted session (skip received chunks)")
     ap.add_argument("--real-sample", default=None,
                     help="path to HP60C sample file (optional)")
     ap.add_argument("--drop-connection", type=int, default=None,

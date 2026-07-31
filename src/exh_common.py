@@ -46,21 +46,27 @@ def dump_json(msg) -> str:
     return json.dumps(msg, separators=(",", ":"))
 
 
-# ---- CRC32C (Castagnoli) pure-python table implementation ----------------
-_CRC32C_TABLE = []
-for _i in range(256):
-    _c = _i
-    for _ in range(8):
-        _c = (0x82F63B78 ^ (_c >> 1)) if (_c & 1) else (_c >> 1)
-    _CRC32C_TABLE.append(_c)
+# ---- CRC32C (Castagnoli) -------------------------------------------------
+# Prefer the C implementation (google-crc32c); fall back to a pure-python
+# table-driven loop (slow, ~0.3 s/MB) when the wheel is unavailable.
+try:
+    import google_crc32c as _gcrc
 
+    def crc32c(data: bytes) -> int:
+        return _gcrc.value(data)
+except ImportError:
+    _CRC32C_TABLE = []
+    for _i in range(256):
+        _c = _i
+        for _ in range(8):
+            _c = (0x82F63B78 ^ (_c >> 1)) if (_c & 1) else (_c >> 1)
+        _CRC32C_TABLE.append(_c)
 
-def crc32c(data: bytes, crc: int = 0) -> int:
-    """Return CRC-32C (Castagnoli) of data."""
-    crc ^= 0xFFFFFFFF
-    for byte in data:
-        crc = _CRC32C_TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
-    return crc ^ 0xFFFFFFFF
+    def crc32c(data: bytes, crc: int = 0) -> int:
+        crc ^= 0xFFFFFFFF
+        for byte in data:
+            crc = _CRC32C_TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+        return crc ^ 0xFFFFFFFF
 
 
 def sha256_hex(data: bytes) -> str:
