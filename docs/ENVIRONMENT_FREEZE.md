@@ -166,3 +166,16 @@ sessions/<session_id>/
 4. **合成数据必须可被特征追踪**：随机点阵（salt-pepper 0.35 概率 235/40）可以；平滑棋盘渐变在部分帧只有 11-17 个 ORB 特征 → "Not enough features in images (old=858, new=16)"。
 5. `ros2 bag play --loop` 每圈 /clock 跳变 → 里程计重启、TF buffer 清空：**真实回放要做地图用单遍播放**。
 6. 地图数据 topic 是 `/mapData`（不是 `/rtabmap/mapData`）。
+
+## 12. P1-11 Open3D 冒烟测试（2026-07-31）
+
+- 安装：`/srv/exhibition/.venv/bin/pip install open3d`（TUNA 镜像，open3d 0.19.0，连带 numpy 2.5.1/scipy/matplotlib；对既有 venv 依赖 websockets/crc32c/mcap 无影响）
+- Smoke test（通过，EXIT=0）：
+  - **合成倾斜平面**（复用 P1-07 synthetic_depth_grid，σ=2.5mm）：点云 307200 pts（全像素有效）；平面拟合 RMSE **2.47mm**（≈噪声 σ）；法向量 (-0.1806,-0.1137,0.9770) vs 解析解 (-0.1845,-0.1153,0.9759)，**点积 0.99999**；平均深度 1.0997m
+  - **真实 chunk 帧**（session 323ff0cd 第 30 帧，extract_frame 取出）：点云成功构建，14083 pts（随机噪声深度大部分 >3m 被默认 depth_trunc 丢弃，属预期）
+
+### 关键决策与坑（记录备查）
+
+1. **`create_from_color_and_depth` 默认 `depth_trunc=3.0m`、`depth_scale=1000.0`**：uint16 mm 深度直接用默认 depth_scale 即正确（mm→m）；若数据含 >3m 深度需显式调 depth_trunc。
+2. Open3D 是 P1-07 depth_projection_model 定标后的点云消费路径；当前 depth_projection_mode=unresolved 时只做几何验证，不冻结投影参数。
+3. venv python 复用 `/srv/exhibition/src`（sys.path 注入），synthetic_depth_grid / extract_frame 两个工具函数跨 P1-07/P1-11 共用。
