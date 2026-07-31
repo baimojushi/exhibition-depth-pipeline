@@ -179,3 +179,20 @@ sessions/<session_id>/
 1. **`create_from_color_and_depth` 默认 `depth_trunc=3.0m`、`depth_scale=1000.0`**：uint16 mm 深度直接用默认 depth_scale 即正确（mm→m）；若数据含 >3m 深度需显式调 depth_trunc。
 2. Open3D 是 P1-07 depth_projection_model 定标后的点云消费路径；当前 depth_projection_mode=unresolved 时只做几何验证，不冻结投影参数。
 3. venv python 复用 `/srv/exhibition/src`（sys.path 注入），synthetic_depth_grid / extract_frame 两个工具函数跨 P1-07/P1-11 共用。
+
+## 13. P2-12 Exhibition CLI（2026-07-31）
+
+- 新增 `src/exhibition_cli.py`（CLI_VERSION 2.0.0），六个子命令全部接入既有工具 CLI，无工具重写：
+  - `ingest-status [--live]`：遍历 sessions/+incoming/ 列出各会话状态（manifest state、chunk bin/part 计数与字节、mcap 存在性、validation.json 存在性）；`--live` 额外经控制 WS 查询 ingest 服务的 disk_status
+  - `validate SID`：跑 validate_dataset.py --pretty，把报告持久化为 sessions/<sid>/validation.json 工件
+  - `unpack SID [--frame N] [--out DIR] [--no-hash]`：纯标准库按 DATA_FRAME_HEADER 解析 chunk_*.bin，写出 frame_%06d.rgb/.depth；--frame 只抽单帧，报告文件列表封顶 500 条
+  - `convert SID [--max-frames N] [--verify]`：跑 convert_to_mcap.py，输出 mcap 计入工件
+  - `replay SID [--timeout S] [--rate R] [--loop]`：bash -c 包装 source setup.bash + CycloneDDS env，`timeout` 包裹 `ros2 bag play`；exit 124 视为成功（超时预期）
+  - `projection-test --synthetic|--session SID [--frame N] [--sdk-pointcloud PATH] [--width/--height/--stride/--seed]`：跑 projection_verify.py，sdk-pointcloud 计入工件
+- **审计日志**：每次运行 append 一行 JSON 到 logs/tasks.jsonl（task id、command、argv、CLI 版本 + repo git short hash + 工具脚本 sha256、起止时间、duration_s、exit_code、工件 sha256、工具 JSON 报告）；详细 stdout/stderr 写入 logs/tasks/<id>.log。run_tool 只执行+记录，finish_task 每次调用只收尾一次（防止双写）。
+- 冒烟测试全部通过（session 323ff0cd）：ingest-status exit0；validate → validation.json（VALID 150 帧）；unpack --frame 30 → rgb 921600B + depth 614400B（尺寸正确）；convert --verify → 300 messages 自检通过；replay --timeout 15 → 9.93s bag 自然播完 exit0（无需触发超时）；projection-test --synthetic → registered RMSE 5.63mm vs naive 170.07mm，improvement 31.99x，76800 pts。
+- 关键决策与坑：
+  1. `global` 与 argparse `default=ROOT` 冲突（SyntaxError: name used prior to global declaration）→ --root 默认值改 None，main() 里 `args.root.resolve() if args.root else ROOT` 再统一重算 SRC/VENV_PY/LOGS 等派生全局，顺带修复 VENV_PY 在 --root 下的陈旧问题。
+  2. run_tool 新签名 `run_tool(record, argv)`，_tool_file 必须放在 record 顶层（validate/convert/projection 一致）；cmd_replay 的缺 mcap 分支也要 finish_task+print_result+exit 三件套，避免旧 draft 的 double-append。
+  3. projection-test 子 parser 原无 --synthetic 参数（synthetic 是隐式默认），显式传会 unrecognized arguments → 补 store_true 参数。
+  4. replay 对短 bag（< timeout）自然播完返回 0，expected_timeout=false，两种结局都按成功处理。
