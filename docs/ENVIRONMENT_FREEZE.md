@@ -149,3 +149,20 @@ sessions/<session_id>/
 2. **FastDDS 在 WSL2 大消息传输失败**（614KB-921KB Image）：topic 能发现但订阅收不到（小消息正常）。解决：**运行 RMW 用 CycloneDDS**（`RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`，已装 ros-jazzy-rmw-cyclonedds-cpp）。
 3. **WSL2 DDS 发现**：默认 multicast 发现不稳定；本机回放/订阅设 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`。`ROS_LOCALHOST_ONLY` 已废弃（警告但仍 honored）。
 4. 跨 RMW 无关的验证捷径：`rclpy.serialization.deserialize_message(raw, Image())` 可直接校验 MCAP 内 CDR 字节与 ROS2 type support 的一致性（无需 init 节点）。
+
+## 11. P1-10 RTAB-Map 启动验证（2026-07-31）
+
+- 安装：`ros-jazzy-rtabmap` + `ros-jazzy-rtabmap-ros`（0.22.1-1noble，TUNA 镜像）
+- Smoke test（通过）：`rgbd_odometry` + `rtabmap` 双节点 + 合成 bag（随机点阵墙匀速平移 2px/帧，倾斜平面深度 1100+0.4u+0.25v mm，60 帧 @15FPS），CycloneDDS + LOCALHOST
+  - `/odom` ~6.5Hz，quality 541-720（std dev ≈5mm/30mrad），真实位姿 x≈1.10m
+  - `/mapData`、`/map`（OccupancyGrid）均发布；local map 12→14、WM 14
+  - 回环检测 + 图优化流程跑通（合成周期数据误报回环被 RGBD/OptimizeMaxError=3.0 拒绝，属预期）
+
+### 关键决策与坑（记录备查）
+
+1. **`rtabmap_slam` 包的 `rtabmap` 二进制只是 SLAM 核心，不自带里程计**，/odom 必须外部提供。单独跑 `rtabmap` 会一直 "no odometry is provided. Image is ignored"。正确拓扑 = `ros2 run rtabmap_odom rgbd_odometry` + `ros2 run rtabmap_slam rtabmap` 双进程（与 rtabmap_launch 的 nodelet 布线一致）。
+2. **`wait_for_transform` 参数是 double（秒），不是 bool**：`:=false` 会直接 abort（InvalidParameterTypeException）。
+3. **RTAB-Map 只用 rgb 的 camera_info**，depth 默认视为与 rgb 已配准（注册）。与我们 depth_projection_mode=unresolved 的工作流衔接：真实深度配准必须靠 P1-07 用真实 SDK 点云定标后注入。
+4. **合成数据必须可被特征追踪**：随机点阵（salt-pepper 0.35 概率 235/40）可以；平滑棋盘渐变在部分帧只有 11-17 个 ORB 特征 → "Not enough features in images (old=858, new=16)"。
+5. `ros2 bag play --loop` 每圈 /clock 跳变 → 里程计重启、TF buffer 清空：**真实回放要做地图用单遍播放**。
+6. 地图数据 topic 是 `/mapData`（不是 `/rtabmap/mapData`）。
