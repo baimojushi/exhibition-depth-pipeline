@@ -73,3 +73,13 @@ sessions/<session_id>/
 - Open3D（P1-11）
 - 协议版本号（与 Capture Agent 协商）
 - depth_projection mode（P1-07 验证后冻结）
+
+## 6. P0-02 网络入口（Tailscale → WSL）
+
+- 方案：Win10 19045 无 WSL 镜像网络 → netsh portproxy 转发（已选定）
+- portproxy 规则：`0.0.0.0:8765 → <WSL IP>:8765`（WSL IP 重启后变化，当前 172.29.87.38）
+- 防火墙规则：`Exhibition WSL Ingest 8765`（TCP 入站放行，所有配置文件）
+- 持久化：计划任务 `\Exhibition\WSLPortProxyRefresh`（每 5 分钟，交互登录用户 root，RunLevel Highest）
+  - 脚本：`C:\ProgramData\Exhibition\wsl-portproxy-refresh.ps1`（检测 vmmem 存活 → 解析 WSL IP → 幂等重写 portproxy）
+- 验收：localhost:8765 → 200（本机）；100.91.183.72:8765 → 200（本机经 Tailscale IP）
+- 已知问题：计划任务注册曾出现"SUCCESS 但查询不到"（Task Scheduler 延迟刷新）；普通 shell 手动 /Run 最高权限任务 Access denied（正常权限隔离）
